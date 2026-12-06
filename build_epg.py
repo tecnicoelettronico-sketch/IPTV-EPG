@@ -55,13 +55,19 @@ REGION_SOURCE_PRIORITY: dict[str, list[str]] = {
 
 XMLTV_TS_RE = re.compile(r"^(\d{14})(?:\s*([+\-]\d{4}))?$")
 TIMESHIFT_RE = re.compile(r"(?:plus|\+)\s*([1-4])\b", re.I)
-COUNTRY_PREFIX_RE = re.compile(r"^(de|fr|es|uk|gb|at|ch|it|swiss|xxx|xxm|adulti|vip|mgsky)\s*[:•\-\|\*]+\s*", re.I)
+COUNTRY_PREFIX_RE = re.compile(r"^(de|fr|es|uk|gb|at|ch|it|swiss|xxx|xxm|adulti|vip|mgsky)\s*[\.:•\-\|\*]+\s*", re.I)
 COUNTRY_SPACE_RE = re.compile(r"^(de|fr|es|uk|gb|at|ch|it|swiss)\s+(?=[a-z0-9])", re.I)
 TLD_RE = re.compile(r"\.(it|de|ch|at|fr|es|uk|pl|be|cz|nl|ro|us2|plex|al|hr|rs|gr)\b", re.I)
 NOISE_WORDS_RE = re.compile(
-    r"\b(full\s*hd|ultra\s*hd|fhd|uhd|hd|sd|4k|8k|raw|hevc|h265|h\.265|"
-    r"5\.1|2\.0|vip|backup|bak|sat|dvs|hermes|stellina|stel|skynet\+?|"
+    r"\b(full\s*hd|ultra\s*hd|fhd|uhd|hd|sd|lq|4k|8k|raw|hevc|h265|h\.265|"
+    r"5\.1|2\.0|script\s*8mb|vip|backup|bak|sat|dvs|hermes|stellina|stel|skynet\+?|"
     r"kali|kaly|quality|power|magenta|wow|tv|channel|italia|europe)\b",
+    re.I,
+)
+IT_NUMBERED_DAZN_RE = re.compile(
+    r"(?:^(?:it\|\s*)?(?:zona\s*(?:dazn|goal)?\s*(?:serie\s*[ab])|dazn\s*(?:sport\s*serie\s*[ab]|it\|\s*event|events?|multisport|serie\s*[ab])|serie\s*[ab])|"
+    r"^(?:\[dazn\]|\[kali\]|\[dvs\]|\[stel\])\s*(?:dazn[-\s]*(?:script[-\s]*)?serie[-\s]*[ab]|events?)|"
+    r"^dazn)\s*[-_\s]*0*(\d{1,2})\b",
     re.I,
 )
 
@@ -81,18 +87,19 @@ def extract_timeshift(text: str) -> tuple[str, int]:
 def clean_display_name(name: str) -> str:
     """Strip common IPTV prefix/quality tags to produce a clean fallback display-name."""
     s = name.strip()
+    s = s.replace("ˢᴬᵀ", " ")
     s = re.sub(r"^\?\s*onexxxplay\s+", "", s, flags=re.I)
     s = re.sub(r"\s*\?\?$", "", s)
     s = re.sub(r"^\|pornbox\|\s*", "", s, flags=re.I)
     for _ in range(2):
         s = COUNTRY_PREFIX_RE.sub("", s)
         s = COUNTRY_SPACE_RE.sub("", s)
-    s = re.sub(r"^[•\-\|\*\s]+", "", s)
+    s = re.sub(r"^[•\-\|\*:\s]+", "", s)
     s = re.sub(r"[《\(][^》\)]*[》\)]", " ", s)
     s = re.sub(r"\[[^\]]*\]", " ", s)
     s = re.sub(
-        r"\b(full\s*hd|ultra\s*hd|fhd|uhd|hd|sd|4k|8k|raw|hevc|h265|h\.265|"
-        r"5\.1|2\.0|vip|backup|bak|sat|dvs|hermes|stellina|stel|skynet\+?|"
+        r"\b(full\s*hd|ultra\s*hd|fhd|uhd|hd|sd|lq|4k|8k|raw|hevc|h265|h\.265|"
+        r"5\.1|2\.0|script\s*8mb|vip|backup|bak|sat|dvs|hermes|stellina|stel|skynet\+?|"
         r"kali|kaly|quality|power|magenta|wow)\b",
         " ",
         s,
@@ -105,7 +112,7 @@ def normalize_key(text: str, region: str = "") -> str:
     """Normalize a channel name or ID into a canonical lookup key."""
     if not text:
         return ""
-    s = text.lower().strip()
+    s = text.lower().strip().replace("ˢᵃᵗ", " ").replace("ˢᴬᵀ", " ")
     s = re.sub(r"^\?\s*onexxxplay\s+", "", s)
     s = re.sub(r"\s*\?\?$", "", s)
     s = re.sub(r"^\|pornbox\|\s*", "", s)
@@ -116,7 +123,7 @@ def normalize_key(text: str, region: str = "") -> str:
         s = re.sub(r"^dazn\s+(?=(canal\+|prime\s*video))", "", s)
     if region == "ES":
         s = re.sub(r"\bm\+", "movistar ", s)
-    s = re.sub(r"^[•\-\|\*\s]+", "", s)
+    s = re.sub(r"^[•\-\|\*:\s]+", "", s)
     s = re.sub(r"^(pluto\s*tv|rakuten\s*tv|discovery|mediaset|vip)\s+", "", s)
     s = re.sub(r"\s*-\s*rakuten\s*tv$", "", s)
     s = re.sub(r"[《\(][^》\)]*[》\)]", " ", s)
@@ -266,6 +273,11 @@ def resolve_channel(
             if tag in indexes and "Rai3.it" in indexes[tag]["exact"]:
                 return tag, indexes[tag]["exact"]["Rai3.it"], shift
 
+    # Prevent wrong provider epg_id on Amazon Prime Video SD from matching Sky Documentaries
+    if reg == "IT" and "prime" in name.lower() and "documentaries" in eid.lower():
+        eid = ""
+        base_eid = ""
+
     priority_tags = REGION_SOURCE_PRIORITY.get(reg, [])
 
     # 1. Exact ID match
@@ -293,6 +305,17 @@ def resolve_channel(
             for target_id in alias_cands:
                 if target_id.lower() in exact:
                     return tag, exact[target_id.lower()], shift
+
+    # 2.5 Numbered Italian DAZN / Serie A / Serie B / Events feeds -> DAZN1.it .. DAZN100.it
+    if reg == "IT":
+        m_dazn = IT_NUMBERED_DAZN_RE.match(base_name)
+        if m_dazn:
+            num = int(m_dazn.group(1))
+            if 1 <= num <= 100:
+                dazn_cid = f"dazn{num}.it"
+                for tag in REGION_SOURCE_PRIORITY["IT"]:
+                    if tag in indexes and dazn_cid in indexes[tag]["exact"]:
+                        return tag, indexes[tag]["exact"][dazn_cid], shift
 
     # 3. Alnum / normalized name & ID match
     for tag in priority_tags:
