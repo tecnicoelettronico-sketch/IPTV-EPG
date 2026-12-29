@@ -6,6 +6,7 @@ import argparse
 import copy
 import gzip
 import json
+import lzma
 import re
 import sys
 import time
@@ -375,6 +376,186 @@ def clone_programme_elem(
     return new_prog
 
 
+def clone_kodi_programme_elem(
+    src_prog: ET.Element,
+    target_channel_id: str,
+    shift_hours: int,
+) -> ET.Element | None:
+    """Create a lightweight Kodi-friendly <programme> with only <title> and <desc>."""
+    start = src_prog.attrib.get("start", "").strip()
+    stop = src_prog.attrib.get("stop", "").strip()
+    if not start or not stop:
+        return None
+    title_el = src_prog.find("title")
+    title_txt = (title_el.text or "").strip() if title_el is not None else ""
+    if not title_txt:
+        return None
+    if shift_hours:
+        start = shift_xmltv_ts(start, shift_hours)
+        stop = shift_xmltv_ts(stop, shift_hours)
+    new_prog = ET.Element("programme", {"start": start, "stop": stop, "channel": target_channel_id})
+    out_title = ET.SubElement(new_prog, "title")
+    if title_el is not None and title_el.attrib.get("lang"):
+        out_title.attrib["lang"] = title_el.attrib["lang"]
+    out_title.text = title_txt
+    desc_el = src_prog.find("desc")
+    desc_txt = (desc_el.text or "").strip() if desc_el is not None else ""
+    if desc_txt:
+        out_desc = ET.SubElement(new_prog, "desc")
+        if desc_el is not None and desc_el.attrib.get("lang"):
+            out_desc.attrib["lang"] = desc_el.attrib["lang"]
+        out_desc.text = desc_txt
+    return new_prog
+
+
+def write_kodi_epg(
+    channel_jobs: list[tuple[str, str, str, int, set[str]]],
+    primary_keys: set[tuple[str, str, str, int]],
+    key_regions: dict[tuple[str, str, int], set[str]],
+    key_clean_names: dict[tuple[str, str, int], set[str]],
+    key_empty_eid_names: dict[tuple[str, str, int], set[str]],
+    indexes: dict[str, dict],
+    programmes_by_src: dict[tuple[str, str], list[ET.Element]],
+    now_utc: datetime,
+    kodi_gz_path: Path | None,
+    kodi_xz_path: Path | None,
+    kodi_days_ahead: int,
+    kodi_hours_back: int,
+) -> None:
+    """Write lightweight Kodi-optimized XMLTV files (epg-kodi.gz and epg-kodi.xz)."""
+    if not kodi_gz_path and not kodi_xz_path:
+        return
+
+    kodi_start = now_utc - timedelta(hours=kodi_hours_back)
+    kodi_end = now_utc + timedelta(days=kodi_days_ahead)
+
+    tv = ET.Element(
+        "tv",
+        {
+            "generator-info-name": "iptv-epg-builder-kodi",
+            "date": now_utc.strftime("%Y%m%d%H%M%S +0000"),
+        },
+    )
+    tv.text = "\n"
+
+    seen_ids_ci: set[str] = set()
+    seen_dns_ci: set[str] = set()
+    kodi_jobs: list[tuple[str, str, str, int]] = []
+    total_dns = 0
+
+    for target_id, src_tag, src_id, shift, raw_names in channel_jobs:
+        cid_low = target_id.lower()
+        if cid_low in seen_ids_ci:
+            continue
+        seen_ids_ci.add(cid_low)
+
+        is_primary = (target_id, src_tag, src_id, shift) in primary_keys
+        key = (src_tag, src_id, shift)
+        regs = key_regions.get(key, set())
+
+        out_ch = ET.Element("channel", {"id": target_id})
+        ch_dns: list[str] = []
+
+        if is_primary:
+            cands: list[str] = []
+            # Clean canonical names first (e.g. "Rai 1", "Canale 5", "Sky TG 24")
+            for nm in sorted(key_clean_names.get(key, set())):
+                cands.append(nm)
+                # Also add compact variant for names like "Sky TG 24" -> "Sky TG24"
+                if "tg 24" in nm.lower():
+                    cands.append(re.sub(r"(?i)tg\s+24", "TG24", nm))
+            # Source display-names without TLD suffixes (skip "Rai 1.it", "Canale 5.it")
+            src_el = indexes[src_tag]["channels"][src_id]
+            for dn in src_el.findall("display-name"):
+                txt = (dn.text or "").strip()
+                if txt and not TLD_RE.search(txt):
+                    cands.append(txt)
+            # For Italian channels, include standard quality variants actually present in playlist
+            if "IT" in regs:
+                for nm in sorted(raw_names):
+                    if re.search(r"(?i)\b(hd|fhd|full\s*hd|sd|4k|uhd)\b", nm) and not re.search(
+                        r"(?i)\b(script|stellina|kali|dvs|hermes|quality|raw|hevc|h265|backup|bak|sat|vip)\b", nm
+                    ):
+                        cands.append(nm)
+            # Include exact names of streams that have no epg_id so Kodi can match them by name
+            for nm in sorted(key_empty_eid_names.get(key, set())):
+                cands.append(nm)
+
+            for nm in cands:
+                nm_clean = nm.strip()
+                if not nm_clean:
+                    continue
+                low = nm_clean.lower()
+                if low in seen_dns_ci:
+                    continue
+                seen_dns_ci.add(low)
+                ch_dns.append(nm_clean)
+        else:
+            # Alias channel: single display-name matching its own ID (epg-guide.com style)
+            ch_dns.append(target_id)
+            seen_dns_ci.add(target_id.lower())
+
+        if not ch_dns:
+            fallback = TLD_RE.sub("", target_id).strip() or target_id
+            ch_dns.append(fallback)
+
+        for nm in ch_dns:
+            el = ET.SubElement(out_ch, "display-name")
+            el.text = nm
+            total_dns += 1
+
+        out_ch.tail = "\n"
+        tv.append(out_ch)
+        kodi_jobs.append((target_id, src_tag, src_id, shift))
+
+    prog_count = 0
+    for target_id, src_tag, src_id, shift in kodi_jobs:
+        for src_prog in programmes_by_src[(src_tag, src_id)]:
+            st_dt = parse_xmltv_ts(src_prog.attrib.get("start", ""))
+            sp_dt = parse_xmltv_ts(src_prog.attrib.get("stop", "")) or st_dt
+            if st_dt is None:
+                continue
+            if shift:
+                st_dt = st_dt + timedelta(hours=shift)
+                sp_dt = sp_dt + timedelta(hours=shift)
+            if sp_dt < kodi_start or st_dt > kodi_end:
+                continue
+            kp = clone_kodi_programme_elem(src_prog, target_id, shift)
+            if kp is not None:
+                kp.tail = "\n"
+                tv.append(kp)
+                prog_count += 1
+
+    print(
+        f"\n[Kodi] Generated {len(kodi_jobs)} channels, {total_dns} display-names, "
+        f"and {prog_count} lightweight programmes."
+    )
+    if len(kodi_jobs) < 100 or prog_count < 1000:
+        raise RuntimeError(
+            f"Kodi sanity check failed: only {len(kodi_jobs)} channels / {prog_count} programmes."
+        )
+
+    xml_bytes = b'<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(tv, encoding="utf-8")
+
+    if kodi_gz_path:
+        tmp_gz = kodi_gz_path.with_suffix(".gz.tmp")
+        with tmp_gz.open("wb") as raw_fh:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0, compresslevel=9) as gz:
+                gz.write(xml_bytes)
+        tmp_gz.replace(kodi_gz_path)
+        print(
+            f"[Kodi] Wrote {kodi_gz_path} ({kodi_gz_path.stat().st_size / 1048576:.2f} MB gz / "
+            f"{len(xml_bytes) / 1048576:.2f} MB xml)"
+        )
+
+    if kodi_xz_path:
+        tmp_xz = kodi_xz_path.with_suffix(".xz.tmp")
+        with lzma.open(tmp_xz, "wb", format=lzma.FORMAT_XZ, preset=6) as xz:
+            xz.write(xml_bytes)
+        tmp_xz.replace(kodi_xz_path)
+        print(f"[Kodi] Wrote {kodi_xz_path} ({kodi_xz_path.stat().st_size / 1048576:.2f} MB xz)")
+
+
 def build_epg(
     channels_path: Path,
     aliases_path: Path,
@@ -382,6 +563,10 @@ def build_epg(
     cache_dir: Path | None,
     days_ahead: int,
     hours_back: int,
+    kodi_gz_path: Path | None = None,
+    kodi_xz_path: Path | None = None,
+    kodi_days_ahead: int = 3,
+    kodi_hours_back: int = 6,
 ) -> None:
     """Fetch sources, resolve channels, and write compressed epg.xml.gz."""
     channels = json.loads(channels_path.read_text(encoding="utf-8"))
@@ -408,6 +593,9 @@ def build_epg(
     # and collect both display-names and distinct non-empty epg_ids.
     grouped_names: dict[tuple[str, str, int], set[str]] = defaultdict(set)
     alias_eids: dict[tuple[str, str, int], set[str]] = defaultdict(set)
+    key_regions: dict[tuple[str, str, int], set[str]] = defaultdict(set)
+    key_clean_names: dict[tuple[str, str, int], set[str]] = defaultdict(set)
+    key_empty_eid_names: dict[tuple[str, str, int], set[str]] = defaultdict(set)
     stats_total: dict[str, int] = defaultdict(int)
     stats_hit: dict[str, int] = defaultdict(int)
 
@@ -420,14 +608,18 @@ def build_epg(
         stats_hit[reg] += 1
         src_tag, src_id, shift = res
         key = (src_tag, src_id, shift)
+        key_regions[key].add(reg)
         raw_name = ch["name"].strip()
         grouped_names[key].add(raw_name)
         cleaned = clean_display_name(raw_name)
         if cleaned:
             grouped_names[key].add(cleaned)
+            key_clean_names[key].add(cleaned)
         eid = (ch.get("epg_id") or "").strip()
         if eid:
             alias_eids[key].add(eid)
+        else:
+            key_empty_eid_names[key].add(raw_name)
 
     print("\n=== Channel Match Summary ===")
     for reg in sorted(stats_total):
@@ -445,6 +637,7 @@ def build_epg(
     )
 
     emitted_ids: set[str] = set()
+    primary_keys: set[tuple[str, str, str, int]] = set()
     channel_jobs: list[tuple[str, str, str, int, set[str]]] = []
 
     for key, names in sorted(grouped_names.items()):
@@ -459,6 +652,7 @@ def build_epg(
         if primary_id in emitted_ids:
             primary_id = f"{src_tag}.{primary_id}"
         emitted_ids.add(primary_id)
+        primary_keys.add((primary_id, src_tag, src_id, shift))
         channel_jobs.append((primary_id, src_tag, src_id, shift, names))
 
         # Emit dedicated alias channel IDs for non-empty epg_ids that differ from primary_id
@@ -492,6 +686,21 @@ def build_epg(
     tmp_path.replace(output_path)
     print(f"Wrote {output_path} ({output_path.stat().st_size / 1048576:.2f} MB)")
 
+    write_kodi_epg(
+        channel_jobs=channel_jobs,
+        primary_keys=primary_keys,
+        key_regions=key_regions,
+        key_clean_names=key_clean_names,
+        key_empty_eid_names=key_empty_eid_names,
+        indexes=indexes,
+        programmes_by_src=programmes_by_src,
+        now_utc=now_utc,
+        kodi_gz_path=kodi_gz_path,
+        kodi_xz_path=kodi_xz_path,
+        kodi_days_ahead=kodi_days_ahead,
+        kodi_hours_back=kodi_hours_back,
+    )
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build tailored epg.xml.gz from XMLTV feeds.")
@@ -499,9 +708,14 @@ def main() -> None:
     parser.add_argument("--channels", type=Path, default=base_dir / "channels.json")
     parser.add_argument("--aliases", type=Path, default=base_dir / "aliases.json")
     parser.add_argument("--output", type=Path, default=base_dir / "epg.xml.gz")
+    parser.add_argument("--kodi-gz", type=Path, default=base_dir / "epg-kodi.gz")
+    parser.add_argument("--kodi-xz", type=Path, default=base_dir / "epg-kodi.xz")
+    parser.add_argument("--no-kodi", action="store_true")
     parser.add_argument("--cache-dir", type=Path, default=None)
     parser.add_argument("--days-ahead", type=int, default=4)
     parser.add_argument("--hours-back", type=int, default=12)
+    parser.add_argument("--kodi-days-ahead", type=int, default=3)
+    parser.add_argument("--kodi-hours-back", type=int, default=6)
     args = parser.parse_args()
 
     build_epg(
@@ -511,6 +725,10 @@ def main() -> None:
         cache_dir=args.cache_dir,
         days_ahead=args.days_ahead,
         hours_back=args.hours_back,
+        kodi_gz_path=None if args.no_kodi else args.kodi_gz,
+        kodi_xz_path=None if args.no_kodi else args.kodi_xz,
+        kodi_days_ahead=args.kodi_days_ahead,
+        kodi_hours_back=args.kodi_hours_back,
     )
 
 
